@@ -95,18 +95,18 @@ def test_build_validation_integration_config_requires_strict_contract(validator)
     assert result.tend == pytest.approx(5 / 120)
     assert result.ton == pytest.approx(0.25)
     assert result.toff == pytest.approx(0.4)
-    assert result.method == "beuler"
+    assert result.method == "cn"
     assert result.petsc is False
 
-    cn_result = validator.build_validation_integration_config(
+    override = validator.build_validation_integration_config(
         base,
         steps=5,
         petsc=True,
-        method="cn",
+        method="beuler",
         integration_config_cls=FakeIntegrationConfig,
     )
-    assert cn_result.method == "cn"
-    assert cn_result.petsc is True
+    assert override.method == "beuler"
+    assert override.petsc is True
 
     missing_q = {"integration": {**base["integration"], "enforce_q_limits": False}}
     with pytest.raises(ValueError, match="enforce_q_limits=true"):

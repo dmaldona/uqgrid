@@ -41,10 +41,9 @@ before dynamic device initialization. Configure it under `integration`:
 
 ```json
 "integration": {
-  "method": "beuler",
-  "arkimex": false,
+  "method": "cn",
   "steps": -1,
-  "petsc": true,
+  "petsc": false,
   "enforce_q_limits": true,
   "q_limit_tolerance": 1e-8,
   "max_q_limit_iterations": null,
@@ -72,15 +71,13 @@ required. Final validation remains disabled unless
 `power_flow_validation.enabled=true` because voltage and branch thresholds are
 model-specific.
 
-`integration.method` defaults to `"beuler"`, and `integration.steps`
-defaults to `-1`. Set `method="cn"` explicitly for PETSc
-Crank-Nicolson. Both initialization sources use the same resolved method and
-normalized time grid, including the initialized sample at `t=0` and exact
-off-grid fault transitions. `integration.arkimex=true` selects PETSc ARKIMEX
-and requires `enforce_dynamic_limits=false`.
+Both initialization sources default to native Crank-Nicolson (`method="cn"`,
+`petsc=false`) with `steps=-1`. Set `petsc=false` in existing configurations
+that explicitly enable PETSc to use the native solver. The normalized time grid
+includes the initialized sample at `t=0` and exact off-grid fault transitions.
 
 Hard dynamic limits default to enabled. Valid parsed SEXS `EMIN`/`EMAX` bounds
-are enforced by native or PETSc backward Euler, PETSc Crank-Nicolson, HERK2,
+are enforced by native and PETSc backward Euler and Crank-Nicolson, HERK2,
 and HERK4. `dynamic_limit_tolerance` defaults to `1e-8`,
 `dynamic_limit_release_tolerance` defaults to `1e-10`, and
 `max_dynamic_limit_iterations` defaults to `20`. Set
@@ -153,14 +150,14 @@ The utility requires a config with the final PF contract enabled:
 Derive the validation config from the exact production config. Preserve the
 existing perturbation, `dt`, `ton`, and `toff` values.
 
-Validate the ACOPF handoff and five undisturbed PETSc Crank-Nicolson steps:
+Check the ACOPF handoff with five undisturbed native Crank-Nicolson steps.
 
 ```bash
 python scripts/run/validate_acopf_init_handoff.py operating-point \
   /path/to/scenario_config.json \
   --source acopf \
-  --output-dir /scratch/$USER/handoff/acopf_petsc_cn \
-  --petsc \
+  --output-dir /scratch/$USER/handoff/acopf_native_cn \
+  --no-petsc \
   --method cn \
   --julia "$JULIA" \
   --exajugo-root "$EXAJUGO_ROOT" \
@@ -169,15 +166,15 @@ python scripts/run/validate_acopf_init_handoff.py operating-point \
   --uqgrid-root "$UQGRID_ROOT"
 ```
 
-Validate the direct UQGrid PF handoff without PETSc:
+Check the direct UQGrid PF handoff with the same solver.
 
 ```bash
 python scripts/run/validate_acopf_init_handoff.py operating-point \
   /path/to/scenario_config.json \
   --source uqgrid_pf \
-  --output-dir /scratch/$USER/handoff/uqgrid_beuler \
+  --output-dir /scratch/$USER/handoff/uqgrid_native_cn \
   --no-petsc \
-  --method beuler \
+  --method cn \
   --uqgrid-root "$UQGRID_ROOT"
 ```
 
@@ -434,9 +431,9 @@ python scripts/run/generate_scenarios_acopf_init.py \
 `--continue` validates that final/min NPZ files, progress, scenario metadata,
 simulation logs, fault axes, and the resolved integration contract agree before
 appending rows. The contract includes the normalized time-grid version, method,
-backend, ARKIMEX selector, `dt`, `steps`/`tend`, `ton`, and `toff`. Outputs created before
-the normalized time-grid contract cannot be continued with this version; use a
-new output directory or basename. It also includes Q-limit enforcement,
+backend, `dt`, `steps`/`tend`, `ton`, and `toff`. Use a new output directory
+or basename for runs that used ARKIMEX or predate the normalized time-grid
+contract. It also includes Q-limit enforcement,
 Q-limit tolerances, the complete final PF-validation policy, and all four
 dynamic-limit settings. Changing any of these requires a new output or an
 exactly matching resume configuration. Contracts without PF fields are

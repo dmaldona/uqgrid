@@ -367,7 +367,6 @@ def test_probml_resume_enforces_normalized_integration_contract(acopf, tmp_path)
             "integration": {
                 "method": "cn",
                 "petsc": True,
-                "arkimex": False,
                 "dt": 0.01,
                 "steps": 10,
                 "tend": 1.0,
@@ -406,6 +405,26 @@ def test_probml_resume_enforces_normalized_integration_contract(acopf, tmp_path)
             min_path,
             expected_integration_contract=changed,
         )
+
+
+def test_replay_defaults_to_native_cn(acopf):
+    from uqgrid.simulation.config import IntegrationConfig
+
+    cfg = IntegrationConfig(**acopf._integration_config_from_config({}))
+    contract = acopf._integration_contract_from_config({})
+    assert cfg.method == contract["method"] == "cn"
+    assert cfg.petsc is contract["petsc"] is False
+    assert "arkimex" not in contract
+
+
+def test_replay_rejects_removed_arkimex_runs(acopf):
+    with pytest.raises(ValueError, match="ARKIMEX"):
+        acopf._integration_config_from_config({"integration": {"arkimex": True}})
+
+    contract = acopf._integration_contract_from_config({})
+    assert acopf._normalize_integration_contract({**contract, "arkimex": False}) == contract
+    with pytest.raises(ValueError, match="ARKIMEX"):
+        acopf._normalize_integration_contract({**contract, "arkimex": True})
 
 
 def test_integration_contract_canonicalizes_pf_settings(acopf):
@@ -941,7 +960,6 @@ def test_startup_preflight_petsc_checked_only_when_enabled(acopf, tmp_path):
         imported.append(name)
         return SimpleNamespace(__version__="test")
 
-    config["integration"]["petsc"] = False
     checks = acopf.collect_startup_preflight_checks(
         config_path=config_path,
         config=config,
@@ -1431,7 +1449,6 @@ def test_integration_config_adapter_preserves_pf_and_dynamic_limit_contract(acop
             "integration": {
                 "steps": 25,
                 "method": "cn",
-                "arkimex": False,
                 "enforce_q_limits": True,
                 "q_limit_tolerance": 6e-8,
                 "max_q_limit_iterations": 12,
@@ -1447,7 +1464,6 @@ def test_integration_config_adapter_preserves_pf_and_dynamic_limit_contract(acop
     assert adapted["enforce_q_limits"] is True
     assert adapted["steps"] == 25
     assert adapted["method"] == "cn"
-    assert adapted["arkimex"] is False
     assert adapted["q_limit_tolerance"] == pytest.approx(6e-8)
     assert adapted["max_q_limit_iterations"] == 12
     assert adapted["power_flow_validation"] == validation
@@ -1460,8 +1476,8 @@ def test_integration_config_adapter_preserves_pf_and_dynamic_limit_contract(acop
     defaults = acopf._integration_config_from_config({})
     assert defaults["enforce_q_limits"] is True
     assert defaults["steps"] == -1
-    assert defaults["method"] == "beuler"
-    assert defaults["arkimex"] is False
+    assert defaults["method"] == "cn"
+    assert defaults["petsc"] is False
     assert defaults["q_limit_tolerance"] == pytest.approx(1e-8)
     assert defaults["max_q_limit_iterations"] is None
     assert defaults["power_flow_validation"] == {}
@@ -1576,7 +1592,6 @@ def test_replay_workers_share_pf_contract_and_success_diagnostics(acopf, tmp_pat
         "dt": 1 / 120,
         "steps": -1,
         "method": "cn",
-        "arkimex": False,
         "power_injection": False,
         "ton": 0.25,
         "toff": 0.4,
@@ -2311,7 +2326,8 @@ def test_production_acopf_probability_zero_uses_uqgrid_direct_only(acopf, tmp_pa
 
     assert progress["accepted_count"] == 1
     assert progress["initialization_source_counts"] == {"uqgrid_pf": 1}
-    assert progress["integration_contract"]["method"] == "beuler"
+    assert progress["integration_contract"]["method"] == "cn"
+    assert progress["integration_contract"]["petsc"] is False
     assert progress["integration_contract"]["enforce_q_limits"] is True
     assert progress["integration_contract"]["power_flow_validation"]["enabled"] is False
     for mode in ("final", "min"):
@@ -2533,7 +2549,8 @@ def test_production_rejects_legacy_handoff_resume_but_status_still_reads(
     assert status["resume_error"] is None
 
 
-def test_production_resume_rejects_changed_integration_method(acopf, tmp_path):
+@pytest.mark.parametrize(("key", "value"), [("method", "beuler"), ("petsc", True)])
+def test_production_resume_rejects_changed_solver(acopf, tmp_path, key, value):
     config_path, _, _, base_raw, base_rop, _ = _production_config(tmp_path, target=1)
     parsed = _large_parsed_basecase(acopf)
     output_dir = tmp_path / "out"
@@ -2548,9 +2565,9 @@ def test_production_resume_rejects_changed_integration_method(acopf, tmp_path):
     )
 
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    config["integration"]["method"] = "cn"
+    config["integration"][key] = value
     config_path.write_text(json.dumps(config), encoding="utf-8")
-    with pytest.raises(ValueError, match="method=.*requested"):
+    with pytest.raises(ValueError, match=f"{key}=.*requested"):
         acopf.run_acopf_production(
             config_path=config_path,
             output_dir=output_dir,
@@ -2909,7 +2926,8 @@ def test_status_reads_existing_state_without_acopf_config(acopf, tmp_path, capsy
     assert printed["fault_rows_completed"] == 2
     assert printed["initialization_source_counts"] == {"acopf": 1}
     assert printed["npz_shapes"]["final"]["Y"] == [1, 2, 1]
-    assert printed["integration_contract"]["method"] == "beuler"
+    assert printed["integration_contract"]["method"] == "cn"
+    assert printed["integration_contract"]["petsc"] is False
     assert printed["integration_contract"]["enforce_q_limits"] is False
     assert printed["integration_contract"]["q_limit_tolerance"] == pytest.approx(
         2e-8

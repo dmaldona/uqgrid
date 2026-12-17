@@ -422,11 +422,12 @@ def _normalize_power_flow_validation_contract(
 
 
 def _normalize_integration_contract(contract: Mapping[str, Any]) -> dict[str, Any]:
+    if contract.get("arkimex"):
+        raise ValueError("Cannot resume an ARKIMEX run. Use a new output directory.")
     required = {
         "time_grid_contract",
         "method",
         "petsc",
-        "arkimex",
         "dt",
         "steps",
         "tend",
@@ -441,7 +442,6 @@ def _normalize_integration_contract(contract: Mapping[str, Any]) -> dict[str, An
         "time_grid_contract": str(contract["time_grid_contract"]),
         "method": str(contract["method"]),
         "petsc": bool(contract["petsc"]),
-        "arkimex": bool(contract["arkimex"]),
         "dt": float(contract["dt"]),
         "steps": int(contract["steps"]),
         "tend": float(contract["tend"]),
@@ -1274,7 +1274,7 @@ def collect_startup_preflight_checks(
     integration_cfg = _integration_config_from_config(config)
     if not dynamic_replay:
         checks.append(_preflight_skip("PETSc", "skipped because this mode does not run dynamic replay"))
-    elif not bool(integration_cfg.get("petsc", True)):
+    elif not integration_cfg["petsc"]:
         checks.append(_preflight_skip("PETSc", "skipped because integration.petsc=false"))
     else:
         checks.append(
@@ -1428,18 +1428,19 @@ def parse_float_list(value: Any, *, default: Sequence[float] | None = None) -> l
 
 def _integration_config_from_config(config: Mapping[str, Any]) -> dict[str, Any]:
     integration_cfg = config.get("integration", {}) or {}
+    if integration_cfg.get("arkimex"):
+        raise ValueError("ARKIMEX has been removed. Choose a supported integration method.")
     validation_cfg = integration_cfg.get("power_flow_validation", {}) or {}
     return {
         "tend": integration_cfg.get("tend", 10.0),
         "dt": integration_cfg.get("dt", 1 / 120.0),
         "steps": integration_cfg.get("steps", -1),
-        "method": integration_cfg.get("method", "beuler"),
+        "method": integration_cfg.get("method", "cn"),
         "power_injection": integration_cfg.get("power_injection", False),
         "ton": integration_cfg.get("ton", 0.25),
         "toff": integration_cfg.get("toff", 0.4),
         "verbose": integration_cfg.get("verbose", False),
-        "petsc": integration_cfg.get("petsc", True),
-        "arkimex": integration_cfg.get("arkimex", False),
+        "petsc": integration_cfg.get("petsc", False),
         "enforce_q_limits": integration_cfg.get("enforce_q_limits", True),
         "q_limit_tolerance": integration_cfg.get("q_limit_tolerance", 1e-8),
         "max_q_limit_iterations": integration_cfg.get("max_q_limit_iterations"),
@@ -1466,7 +1467,6 @@ def _integration_contract_from_config(config: Mapping[str, Any]) -> dict[str, An
             "time_grid_contract": _TIME_GRID_CONTRACT,
             "method": values["method"],
             "petsc": values["petsc"],
-            "arkimex": values["arkimex"],
             "dt": values["dt"],
             "steps": values["steps"],
             "tend": values["tend"],
