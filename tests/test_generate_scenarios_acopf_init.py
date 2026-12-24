@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -816,6 +817,7 @@ def test_resolve_acopf_initialization_config_precedence(acopf, tmp_path):
     assert resolved.acopf_timeout_s == pytest.approx(300)
     assert resolved.acopf_probability == pytest.approx(1.0)
     assert resolved.source_seed == 1234
+    assert resolved.slack_redistribution_cap_mw == 3.0
 
     direct_only = acopf.resolve_acopf_initialization_config(
         no_cli,
@@ -845,7 +847,8 @@ def test_startup_preflight_success_for_acopf_inputs(acopf, tmp_path):
     config["integration"]["petsc"] = False
     exajugo_root = tmp_path / "exajugo"
     exajugo_root.mkdir()
-    (exajugo_root / "ACOPF.jl").write_text("# acopf", encoding="utf-8")
+    (exajugo_root / "modules").mkdir()
+    (exajugo_root / "modules" / "SCACOPFSubproblems.jl").touch()
     (exajugo_root / "Project.toml").write_text("[deps]\n", encoding="utf-8")
     julia = tmp_path / "julia"
     julia.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -938,7 +941,7 @@ def test_startup_preflight_exajugo_required_only_when_acopf_can_run(acopf, tmp_p
     failure_labels = {failure.label for failure in acopf._preflight_failures(acopf_checks)}
     assert {
         "ExaJuGO root",
-        "ExaJuGO ACOPF.jl",
+        "ExaJuGO SCACOPFSubproblems.jl",
         "ExaJuGO Project.toml",
         "ExaJuGO base RAW",
         "ExaJuGO base ROP",
@@ -1042,26 +1045,40 @@ def test_run_exajugo_acopf_success_nonzero_missing_and_timeout(acopf, tmp_path):
     )
 
     case_dir = _minimal_case_dir(tmp_path)
+    draw = dict(iteration_mode="intermediate", iteration_seed=11)
 
     def success_run(cmd, timeout, capture_output, text):
         assert timeout == pytest.approx(9)
         assert capture_output is True
         assert text is True
+        assert cmd[2].endswith("sample_acopf.jl") and cmd[3:5] == ["11", "intermediate"]
+        solution_dir = Path(cmd[-2])
+        solution_dir.mkdir(exist_ok=True)
+        (solution_dir / "selected.txt").write_text(_basecase_text())
+        (solution_dir / "iteration.txt").write_text("2 4")
         system_dir = os.path.abspath(cmd[-1])
         os.makedirs(system_dir, exist_ok=True)
         with open(os.path.join(system_dir, "Basecase_solution.txt"), "w", encoding="utf-8") as f:
             f.write(_basecase_text())
         return subprocess.CompletedProcess(cmd, 0, "ok", "")
 
-    result = acopf.run_exajugo_acopf(case_dir, cfg, subprocess_run=success_run)
+    result = acopf.run_exajugo_acopf(case_dir, cfg, **draw, subprocess_run=success_run)
     assert result["success"] is True
     assert result["returncode"] == 0
+    assert Path(result["basecase_path"]).name == "selected.txt"
+    assert result["acopf_iteration"] == {"selected": 2, "final": 4, "seed": 11}
+    # Old solution files cannot authorize a new run without a fresh iteration marker.
+    stale = acopf.run_exajugo_acopf(
+        case_dir, cfg, **draw,
+        subprocess_run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "ok", ""),
+    )
+    assert stale["reject_reason"] == "acopf_invalid_iteration"
     assert (case_dir / "acopf_stdout.txt").read_text(encoding="utf-8") == "ok"
 
     failed_dir = _minimal_case_dir(tmp_path / "failed")
     result = acopf.run_exajugo_acopf(
         failed_dir,
-        cfg,
+        cfg, **draw,
         subprocess_run=lambda cmd, timeout, capture_output, text: subprocess.CompletedProcess(
             cmd, 2, "", "bad"
         ),
@@ -1072,7 +1089,7 @@ def test_run_exajugo_acopf_success_nonzero_missing_and_timeout(acopf, tmp_path):
     missing_dir = _minimal_case_dir(tmp_path / "missing")
     result = acopf.run_exajugo_acopf(
         missing_dir,
-        cfg,
+        cfg, **draw,
         subprocess_run=lambda cmd, timeout, capture_output, text: subprocess.CompletedProcess(
             cmd, 0, "", ""
         ),
@@ -1085,7 +1102,7 @@ def test_run_exajugo_acopf_success_nonzero_missing_and_timeout(acopf, tmp_path):
     def timeout_run(cmd, timeout, capture_output, text):
         raise subprocess.TimeoutExpired(cmd, timeout, output="partial", stderr="slow")
 
-    result = acopf.run_exajugo_acopf(timeout_dir, cfg, subprocess_run=timeout_run)
+    result = acopf.run_exajugo_acopf(timeout_dir, cfg, **draw, subprocess_run=timeout_run)
     assert result["success"] is False
     assert result["reject_reason"] == "acopf_timeout"
     assert (timeout_dir / "acopf_stdout.txt").read_text(encoding="utf-8") == "partial"
@@ -1232,7 +1249,7 @@ def test_run_acopf_smoke_success_writes_diagnostics(acopf, tmp_path):
         base_rop=base_rop,
     )
 
-    def acopf_runner(case_dir, acopf_config):
+    def acopf_runner(case_dir, acopf_config, **draw):
         basecase = tmp_path / "Basecase_solution.txt"
         basecase.write_text(_basecase_text(include_load_section=True), encoding="utf-8")
         return {"success": True, "accepted": True, "basecase_path": str(basecase)}
@@ -1271,13 +1288,13 @@ def test_run_acopf_smoke_success_writes_diagnostics(acopf, tmp_path):
                 "diagnostics": {"accepted": False, "reject_reason": "pf_non_converged"},
                 "diagnostics_attempts": [],
             },
-            lambda case_dir, cfg: {"success": True, "basecase_path": "unused"},
+            lambda case_dir, cfg, **draw: {"success": True, "basecase_path": "unused"},
             lambda **kwargs: {"success": True},
             "pf_non_converged",
         ),
         (
             _candidate_success,
-            lambda case_dir, cfg: {
+            lambda case_dir, cfg, **draw: {
                 "success": False,
                 "accepted": False,
                 "reject_reason": "acopf_nonzero_exit",
@@ -1287,7 +1304,7 @@ def test_run_acopf_smoke_success_writes_diagnostics(acopf, tmp_path):
         ),
         (
             _candidate_success,
-            lambda case_dir, cfg: {
+            lambda case_dir, cfg, **draw: {
                 "success": True,
                 "accepted": True,
                 "basecase_path": "missing",
@@ -1301,7 +1318,7 @@ def test_run_acopf_smoke_success_writes_diagnostics(acopf, tmp_path):
         ),
         (
             _candidate_success,
-            lambda case_dir, cfg: {
+            lambda case_dir, cfg, **draw: {
                 "success": True,
                 "accepted": True,
                 "basecase_path": "basecase",
@@ -3075,3 +3092,229 @@ def test_smoke_cli_forwards_sampling_seed_to_candidate(
     assert acopf.main(args) == 1
     assert seen == [9876 if use_source_seed else 1234]
     assert json.loads(capsys.readouterr().out)["accepted"] is False
+
+
+@pytest.fixture
+def slack_system(acopf):
+    bus = acopf._load_generate_scenarios_module().Bus
+    # 50 MVA base, middle generator at the slack bus, 1:3 headroom elsewhere.
+    return SimpleNamespace(
+        basemva=50.0, nbuses=3,
+        buses=[SimpleNamespace(type=t, id=i) for i, t in enumerate((bus.PV, bus.SLACK, bus.PV))],
+        branches=[SimpleNamespace(fr=0, to=1), SimpleNamespace(fr=1, to=2)],
+        gens=[SimpleNamespace(bus=i, psch=p, qsch=0.1) for i, p in enumerate((0.5, 1.0, 0.5))],
+        get_pgen_bounds=lambda: (np.zeros(3), np.array([0.6, 1.0, 0.8])),
+    )
+
+
+def test_slack_redistribution_includes_losses(acopf, slack_system):
+    moves = []
+    settings = {"enforce_q_limits": True, "q_limit_tolerance": 1e-8}
+
+    def solve(psys, *, verbose, **kwargs):
+        assert kwargs == settings and not verbose
+        pg = np.array([g.psch for g in psys.gens])
+        assert pg[1] == 1.0
+        assert pg[2] - 0.5 == pytest.approx(3 * (pg[0] - 0.5))
+        assert all(g.qsch == 0.1 for g in psys.gens)
+        added = pg[0] + pg[2] - 1.0
+        moves.append(added * psys.basemva)
+        pg[1] = 1.04 - 0.9 * added
+        return SimpleNamespace(gen_psch=pg)
+
+    result, info = acopf._redistribute_slack_pg(
+        slack_system, SimpleNamespace(gen_psch=np.array([0.5, 1.04, 0.5])),
+        runpf_func=solve, pf_settings=settings, cap_mw=3, generator_tolerance_pu=1e-6,
+    )
+    assert info["applied"] and info["passes"] == 2
+    assert moves == pytest.approx([2.0, info["added_mw"]])
+    assert 2.22 < info["added_mw"] < 2.23
+    assert info["final_excess_mw"] == 0.0
+    assert 1.0 - 1e-6 <= result.gen_psch[1] <= 1.0
+
+
+@pytest.mark.parametrize("pg", [0.98, 1.0000005])
+def test_slack_redistribution_skips_within_tolerance(acopf, slack_system, pg):
+    old = SimpleNamespace(gen_psch=np.array([0.5, pg, 0.5]))
+    result, info = acopf._redistribute_slack_pg(
+        slack_system, old, runpf_func=pytest.fail, pf_settings={},
+        cap_mw=0, generator_tolerance_pu=1e-6,
+    )
+    assert result is old and not info["applied"] and info["passes"] == 0
+
+
+@pytest.mark.parametrize(
+    "cap,pg,reason",
+    [(0, 1.04, "cap_exceeded"), (2.1, 1.04, "cap_exceeded"),
+     (25, 1.50, "insufficient_headroom"), (3, 1.04, "not_converged")],
+)
+def test_slack_redistribution_rejections(acopf, slack_system, cap, pg, reason):
+    def solve(psys, **kwargs):
+        p = np.array([g.psch for g in psys.gens])
+        added = p[0] + p[2] - 1.0
+        assert 0 < added * psys.basemva <= cap + 1e-10
+        if reason == "not_converged":
+            raise RuntimeError("PF failed")
+        p[1] = pg - 0.9 * added
+        return SimpleNamespace(gen_psch=p)
+
+    with pytest.raises(acopf._SlackRedistributionError) as err:
+        acopf._redistribute_slack_pg(
+            slack_system, SimpleNamespace(gen_psch=np.array([0.5, pg, 0.5])),
+            runpf_func=solve, pf_settings={}, cap_mw=cap, generator_tolerance_pu=1e-6,
+        )
+    assert err.value.reason == "slack_redistribution_" + reason
+    assert not err.value.diagnostics["applied"]
+    assert [g.psch for g in slack_system.gens] == [0.5, 1.0, 0.5]
+
+
+def test_slack_redistribution_rejects_cross_island_transfer(acopf, slack_system):
+    slack_system.branches.pop()
+    with pytest.raises(acopf._SlackRedistributionError, match="unsupported_topology"):
+        acopf._redistribute_slack_pg(
+            slack_system, SimpleNamespace(gen_psch=np.array([0.5, 1.04, 0.5])),
+            runpf_func=pytest.fail, pf_settings={}, cap_mw=3, generator_tolerance_pu=1e-6,
+        )
+
+
+def test_iteration_draw_uses_accepted_acopf_slots(acopf):
+    for block in range(20):
+        draws = [acopf._acopf_draw(42, i * 3, i) for i in range(block * 5, block * 5 + 5)]
+        assert sum(d["iteration_mode"] == "final" for d in draws) == 1
+    original = acopf._acopf_draw(42, 10, 2)
+    retry = acopf._acopf_draw(42, 12, 2)
+    assert original == acopf._acopf_draw(42, 10, 2)
+    assert original["iteration_mode"] == retry["iteration_mode"]
+    assert original["iteration_seed"] != retry["iteration_seed"]
+
+
+@pytest.mark.parametrize("mode,k,n,valid", [
+    ("intermediate", 0, 10, False),
+    ("intermediate", 10, 10, False),
+    ("final", 2, 10, False),
+    ("intermediate", 1, 1, False),
+    ("final", 0, 0, False),
+    ("intermediate", 7, 10, True),
+    ("final", 10, 10, True),
+])
+def test_solver_requires_matching_iteration(acopf, tmp_path, mode, k, n, valid):
+    cfg = acopf.AcopfInitializationConfig("julia", tmp_path, None, None)
+    case = _minimal_case_dir(tmp_path)
+    def solve(cmd, **kwargs):
+        for parent, name in ((cmd[-1], "Basecase_solution.txt"), (cmd[-2], "selected.txt")):
+            Path(parent).mkdir()
+            (Path(parent) / name).write_text(_basecase_text())
+        (Path(cmd[-2]) / "iteration.txt").write_text(f"{k} {n}")
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+    result = acopf.run_exajugo_acopf(
+        case, cfg, iteration_mode=mode, iteration_seed=7, subprocess_run=solve
+    )
+    if valid:
+        assert result["success"]
+        assert Path(result["basecase_path"]).name == (
+            "Basecase_solution.txt" if mode == "final" else "selected.txt"
+        )
+    else:
+        assert not result["success"] and result["reject_reason"] == "acopf_invalid_iteration"
+
+
+def test_configurable_redistribution_cap(acopf):
+    cfg = {"acopf_initialization": {"slack_redistribution_cap_mw": 1.5}}
+    def resolve(**kwargs):
+        return acopf.resolve_acopf_initialization_config(
+            SimpleNamespace(**kwargs), cfg, env={}, require_paths=False
+        ).slack_redistribution_cap_mw
+    assert resolve() == 1.5
+    assert resolve(slack_redistribution_cap_mw=0) == 0
+    for bad in [-1, float("inf"), float("nan")]:
+        with pytest.raises(ValueError, match="slack_redistribution_cap_mw"):
+            resolve(slack_redistribution_cap_mw=bad)
+
+
+def test_adjusted_schedule_is_used_for_pf_and_features(acopf, tmp_path):
+    base = tmp_path / "selected.txt"
+    base.write_text(_basecase_text())
+    original = base.read_bytes()
+    psys = _DummyPsys()
+    seen = []
+    def redistribute(system, solution, **kwargs):
+        assert kwargs["cap_mw"] == 1.5
+        system.gens[0].psch = 0.5
+        system.gens[1].psch = 0.61
+        return solution, {"applied": True, "added_mw": 1.0}
+    def validate(system, solution, **kwargs):
+        seen.append(system.gens[1].psch)
+        return dict(valid=True, failure_reasons=[])
+    solution = SimpleNamespace(
+        v_magnitudes=np.ones(2), v_angles=np.zeros(2), gen_psch=np.array([0.55, 0.61]),
+        gen_qsch=np.array([0.09, 0.13]), residual_norm=1e-11,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(acopf, "_redistribute_slack_pg", redistribute)
+        result = acopf.validate_acopf_power_flow(
+            raw_path="x", dyr_path="y", basecase_path=base, case_raw_path="raw",
+            load_psse_func=lambda _: psys, add_dyr_func=lambda *args: None,
+            runpf_func=lambda *args, **kw: solution, validate_pf_func=validate,
+            pf_residual_tol=1e-8, slack_redistribution_cap_mw=1.5,
+            integration_config={"power_flow_validation": {"enabled": True}},
+            acopf_iteration={"selected": 2, "final": 10, "seed": 7},
+        )
+    assert result["success"] and seen == [0.61]
+    assert base.read_bytes() == original
+    assert result["handoff_summary"]["acopf_iteration"]["selected"] == 2
+    replay = acopf.parse_exajugo_basecase(result["replay_basecase_path"])
+    np.testing.assert_allclose(replay.p_gen_mw, [50, 0, 61])
+    np.testing.assert_allclose(acopf.build_acopf_probml_x(replay, 100),
+                               [[0.5, 0.61, 0.11, 0.22], [0.10, 0.12, -0.03, -0.04]])
+
+
+def test_production_resume_after_capped_draw(acopf, tmp_path):
+    path, _, _, raw, rop, _ = _production_config(tmp_path, target=5)
+    cfg = _production_acopf_config(acopf, tmp_path, raw, rop)
+    draws = []
+    retained = []
+
+    def solve(case_dir, config, **draw):
+        draws.append(draw)
+        selected = Path(case_dir) / "selected.txt"
+        selected.write_text(_basecase_text())
+        return {"success": True, "basecase_path": str(selected)}
+
+    def validate(*, sample_idx, basecase_path, slack_redistribution_cap_mw, **kwargs):
+        assert slack_redistribution_cap_mw == 3
+        if sample_idx in (0, 2):
+            return {"success": False, "reject_reason": "slack_redistribution_cap_exceeded"}
+        retained.append(draws[-1]["iteration_mode"])
+        replay = Path(basecase_path).with_name("replay.txt")
+        replay.write_text(_basecase_text().replace("60.0,", "61.0,"))
+        return {"success": True, "replay_basecase_path": str(replay)}
+
+    def faults(tasks, context, **kwargs):
+        assert Path(context["basecase_path"]).name == "replay.txt"
+        return _successful_fault_runner([])(tasks, context, **kwargs)
+
+    common = dict(
+        config_path=path, output_dir=tmp_path / "out", probml_basename="prod",
+        candidate_func=_candidate_success, acopf_runner_func=solve, pf_validator_func=validate,
+        state_metadata_func=lambda **kw: {"delta_state_indices": [0, 2]},
+        fault_runner_func=faults,
+    )
+    for limit in (1, 3, 7):
+        result = acopf.run_acopf_production(
+            **common, acopf_config=cfg, max_total_attempts=limit, continue_run=limit > 1
+        )
+    assert result["accepted_count"] == 5
+    assert retained.count("final") == 1
+    assert draws == [
+        acopf._acopf_draw(cfg.source_seed, i, slot)
+        for i, slot in enumerate([0, 0, 1, 1, 2, 3, 4])
+    ]
+    for suffix in ("final", "min"):
+        with np.load(tmp_path / "out" / f"prod_{suffix}.npz") as data:
+            assert data["sample_idx"].tolist() == [1, 3, 4, 5, 6]
+            np.testing.assert_allclose(data["X"][:, 0, 1], 0.61)
+    changed = acopf.AcopfInitializationConfig(
+        "julia", tmp_path, raw, rop, slack_redistribution_cap_mw=4
+    )
+    with pytest.raises(ValueError, match="sampling settings changed"):
+        acopf.run_acopf_production(**common, acopf_config=changed, continue_run=True)

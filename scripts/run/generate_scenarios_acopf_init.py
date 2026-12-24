@@ -657,6 +657,18 @@ def select_initialization_source(
     return "acopf" if float(rng.random()) < probability else "uqgrid_pf"
 
 
+def _acopf_draw(source_seed: int, sample_idx: int, accepted_acopf_count: int) -> dict[str, Any]:
+    """One random final slot per five retained ACOPF rows, independent of retries."""
+    block, slot = divmod(accepted_acopf_count, 5)
+    # Separate random streams for source choice, final placement and Ipopt sampling.
+    final_slot = np.random.default_rng([source_seed, block, 1]).integers(5)
+    seed = np.random.SeedSequence([source_seed, sample_idx, 2]).generate_state(1)[0]
+    return {
+        "iteration_mode": "final" if slot == final_slot else "intermediate",
+        "iteration_seed": int(seed),
+    }
+
+
 def append_probml_dataset_row(
     out_path: str | Path,
     *,
@@ -854,6 +866,11 @@ class AcopfInitializationConfig:
     acopf_timeout_s: float = 300.0
     acopf_probability: float = 1.0
     source_seed: int = 1234
+    slack_redistribution_cap_mw: float = 3.0
+
+    def __post_init__(self):
+        if not np.isfinite(self.slack_redistribution_cap_mw) or self.slack_redistribution_cap_mw < 0:
+            raise ValueError("slack_redistribution_cap_mw must be finite and nonnegative")
 
 
 @dataclass(frozen=True)
@@ -1056,6 +1073,12 @@ def resolve_acopf_initialization_config(
         base_rop=None if base_rop is None else Path(base_rop).expanduser(),
         acopf_timeout_s=float(timeout),
         acopf_probability=parse_probability(acopf_probability),
+        slack_redistribution_cap_mw=float(_pick_setting(
+            args, section, env,
+            arg_name="slack_redistribution_cap_mw",
+            config_name="slack_redistribution_cap_mw",
+            default=3.0,
+        )),
         source_seed=int(source_seed),
     )
 
@@ -1314,9 +1337,16 @@ def collect_startup_preflight_checks(
     exajugo_root = acopf_config.exajugo_root
     checks.append(
         _preflight_path_check(
-            "ExaJuGO ACOPF.jl",
-            None if exajugo_root is None else exajugo_root / "ACOPF.jl",
-            fix="Point ExaJuGO root at a checkout containing ACOPF.jl.",
+            "ACOPF sampling driver",
+            Path(__file__).with_name("sample_acopf.jl"),
+            fix="Keep sample_acopf.jl next to generate_scenarios_acopf_init.py.",
+        )
+    )
+    checks.append(
+        _preflight_path_check(
+            "ExaJuGO SCACOPFSubproblems.jl",
+            None if exajugo_root is None else exajugo_root / "modules" / "SCACOPFSubproblems.jl",
+            fix="Point ExaJuGO root at a checkout containing modules/SCACOPFSubproblems.jl.",
         )
     )
     checks.append(
@@ -1945,6 +1975,8 @@ def run_exajugo_acopf(
     case_dir: str | Path,
     acopf_config: AcopfInitializationConfig,
     *,
+    iteration_mode: str,
+    iteration_seed: int,
     subprocess_run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     """Run ExaJuGO ACOPF and return a compact success/failure diagnostic."""
@@ -1953,11 +1985,18 @@ def run_exajugo_acopf(
     system_dir = case_dir / "acopf_system"
     stdout_path = case_dir / "acopf_stdout.txt"
     stderr_path = case_dir / "acopf_stderr.txt"
-    basecase_path = system_dir / "Basecase_solution.txt"
+    final_path = system_dir / "Basecase_solution.txt"
+    selected_path = solution_dir / "selected.txt"
+    marker = solution_dir / "iteration.txt"
+    # A failed rerun must never authorize a previously exported solution.
+    marker.unlink(missing_ok=True)
+    basecase_path = final_path if iteration_mode == "final" else selected_path
     command = [
         acopf_config.julia,
         f"--project={acopf_config.exajugo_root}",
-        str(acopf_config.exajugo_root / "ACOPF.jl"),
+        str(Path(__file__).resolve().with_name("sample_acopf.jl")),
+        str(iteration_seed),
+        iteration_mode,
         str(case_dir / "case.raw"),
         str(case_dir / "case.rop"),
         str(solution_dir),
@@ -1968,6 +2007,9 @@ def run_exajugo_acopf(
     result: dict[str, Any] = {
         "record_type": "acopf_run",
         "case_dir": str(case_dir),
+        "iteration_mode": iteration_mode,
+        "iteration_seed": iteration_seed,
+        "final_basecase_path": str(final_path),
         "command": command,
         "stdout_path": str(stdout_path),
         "stderr_path": str(stderr_path),
@@ -2009,11 +2051,13 @@ def run_exajugo_acopf(
         result.update(
             {
                 "reject_stage": "acopf",
-                "reject_reason": "acopf_nonzero_exit",
+                "reject_reason": (
+                    "acopf_no_eligible_iteration" if completed.returncode == 3 else "acopf_nonzero_exit"
+                ),
             }
         )
         return result
-    if not basecase_path.exists():
+    if not final_path.is_file() or not basecase_path.is_file():
         result.update(
             {
                 "reject_stage": "acopf",
@@ -2022,6 +2066,14 @@ def run_exajugo_acopf(
         )
         return result
 
+    try:
+        k, n = map(int, marker.read_text(encoding="utf-8").split())
+        if not (1 <= k <= n) or (k == n) != (iteration_mode == "final"):
+            raise ValueError(f"Unexpected {iteration_mode} iteration {k} of {n}")
+    except (OSError, ValueError) as exc:
+        result.update(reject_stage="acopf", reject_reason="acopf_invalid_iteration", error=str(exc))
+        return result
+    result["acopf_iteration"] = {"selected": k, "final": n, "seed": iteration_seed}
     result.update({"success": True, "accepted": True, "reject_reason": None})
     return result
 
@@ -2522,6 +2574,108 @@ def _compare_handoff_states(
     }
 
 
+class _SlackRedistributionError(RuntimeError):
+    def __init__(self, reason: str, diagnostics: Mapping[str, Any]):
+        super().__init__(reason)
+        self.reason = reason
+        self.diagnostics = {**diagnostics, "reason": reason}
+
+
+def _redistribute_slack_pg(
+    psys: Any,
+    pf_solution: Any,
+    *,
+    runpf_func: Callable[..., Any],
+    pf_settings: Mapping[str, Any],
+    cap_mw: float,
+    generator_tolerance_pu: float,
+    verbose: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """Relieve upper slack Pg excess by sharing bounded MW increases over headroom."""
+    from uqgrid.simulation.pflow import _island_slack_diagnostics
+
+    gs = _load_generate_scenarios_module()
+    slack = gs._slack_generator_mask(psys)
+    lower, upper = psys.get_pgen_bounds()
+    base = float(psys.basemva)
+    pg = np.asarray(pf_solution.gen_psch, dtype=float)
+    excess = float(np.max((pg - upper)[slack], initial=0.0))
+    info = {
+        "cap_mw": cap_mw, "applied": False, "passes": 0, "added_mw": 0.0,
+        "initial_excess_mw": excess * base, "final_excess_mw": excess * base,
+    }
+    if excess <= generator_tolerance_pu:
+        return pf_solution, info
+    if slack.sum() != 1 or _island_slack_diagnostics(psys)["island_count"] != 1:
+        raise _SlackRedistributionError("slack_redistribution_unsupported_topology", info)
+
+    idx = int(np.flatnonzero(slack)[0])
+    room = float(np.maximum(upper - pg, 0.0)[~slack].sum())
+    limit = min(cap_mw / base, room)
+    limit_reason = (
+        "slack_redistribution_cap_exceeded" if cap_mw / base <= room
+        else "slack_redistribution_insufficient_headroom"
+    )
+    # Every trial starts from the original schedule. The cap includes loss corrections.
+    previous_move, previous_gap = 0.0, excess
+    move = min(excess, limit)
+    margin = max(generator_tolerance_pu, 1e-8)
+    failure = "slack_redistribution_not_converged"
+    try:
+        for _ in range(8):
+            if move <= 0 or not np.isfinite(move):
+                raise _SlackRedistributionError(limit_reason if not limit else failure, info)
+            allocation = gs._redistribute_active_power_mismatch(
+                pg, lower, upper, move, participation_mask=~slack,
+                policy="headroom", return_diagnostics=True,
+            )
+            if allocation["unresolved_mismatch"] > 1e-9:
+                raise _SlackRedistributionError("slack_redistribution_insufficient_headroom", info)
+            for i in np.flatnonzero(~slack):
+                psys.gens[i].psch = allocation["p_gen"][i]
+            info["added_mw"] = allocation["applied_mismatch"] * base
+            info["passes"] += 1
+            try:
+                solved = runpf_func(psys, verbose=verbose, **pf_settings)
+            except Exception as exc:
+                raise _SlackRedistributionError(failure, {**info, "error": str(exc)}) from exc
+            gap = float(solved.gen_psch[idx] - upper[idx])
+            info["final_excess_mw"] = max(gap, 0.0) * base
+            if not np.isfinite(gap) or not getattr(solved, "converged", True):
+                raise _SlackRedistributionError(failure, info)
+            if -margin <= gap <= 0 or (move == limit and gap <= generator_tolerance_pu):
+                info["applied"] = True
+                return solved, info
+            if move == limit and gap > generator_tolerance_pu:
+                raise _SlackRedistributionError(limit_reason, info)
+            # Secant step for the total MW move, targeting just inside the Pg limit.
+            if gap == previous_gap:
+                break
+            step = (gap + margin / 2) * (move - previous_move) / (gap - previous_gap)
+            previous_move, previous_gap = move, gap
+            move = min(move - step, limit)
+        raise _SlackRedistributionError(failure, info)
+    except _SlackRedistributionError:
+        for i in np.flatnonzero(~slack):
+            psys.gens[i].psch = pg[i]
+        raise
+
+
+def _write_redispatched_basecase(path: Path, parsed: ParsedExaJuGOBasecase, psys: Any) -> Path:
+    """Preserve sampled controls and write the Pg schedule used for the validated PF."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    start = lines.index("--generator section") + 2
+    rows = [i for i in range(start, len(lines)) if lines[i].strip()]
+    for gen, j in zip(psys.gens, np.flatnonzero(parsed.nonzero_gen_mask)):
+        i = rows[j]
+        fields = lines[i].split(",")
+        fields[2] = f" {gen.psch * psys.basemva:.17g}"
+        lines[i] = ",".join(fields)
+    replay = path.with_name("replay.txt")
+    replay.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return replay
+
+
 def _validate_replay_handoff(
     *,
     raw_path: str | Path,
@@ -2539,6 +2693,8 @@ def _validate_replay_handoff(
     load_psse_func: Callable[..., Any] | None = None,
     add_dyr_func: Callable[..., Any] | None = None,
     runpf_func: Callable[..., Any] | None = None,
+    slack_redistribution_cap_mw: float | None = None,
+    acopf_iteration: Mapping[str, int] | None = None,
     validate_pf_func: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Check the replay PF contract once, retaining imported/solved diagnostics."""
@@ -2561,6 +2717,7 @@ def _validate_replay_handoff(
     }
     artifacts, slack_map, flow_map = {}, {}, {}
     if source == "acopf":
+        summary["acopf_iteration"] = acopf_iteration
         artifacts, slack_map, flow_map = _exajugo_handoff_artifacts(
             Path(basecase_path), Path(case_raw_path)
         )
@@ -2654,6 +2811,16 @@ def _validate_replay_handoff(
         before = _capture_handoff_state(psys)
         report["before"] = _compact_handoff_state(before)
         pf_solution = runpf_func(psys, verbose=verbose, **pf_settings)
+        if source == "acopf" and slack_redistribution_cap_mw is not None:
+            pf_solution, redistribution = _redistribute_slack_pg(
+                psys, pf_solution, runpf_func=runpf_func, pf_settings=pf_settings,
+                cap_mw=slack_redistribution_cap_mw,
+                generator_tolerance_pu=policy["generator_limit_tolerance"],
+                verbose=verbose,
+            )
+            summary["slack_redistribution"] = redistribution
+            if redistribution["applied"]:
+                report["replay_p_gen_mw"] = [g.psch * psys.basemva for g in psys.gens]
         after = _capture_handoff_state(psys, pf_solution)
         report["after"] = _compact_handoff_state(after)
         report["comparisons"] = _compare_handoff_states(
@@ -2710,6 +2877,12 @@ def _validate_replay_handoff(
                     reject_stage=stage,
                     reject_reason=f"{stage}_validation_failed",
                 )
+        if summary["accepted"] and summary.get("slack_redistribution", {}).get("applied"):
+            summary["replay_basecase_path"] = str(
+                _write_redispatched_basecase(Path(basecase_path), parsed, psys)
+            )
+    except _SlackRedistributionError as exc:
+        summary.update(reject_reason=exc.reason, slack_redistribution=exc.diagnostics)
     except Exception as exc:
         summary.update(
             success=False,
@@ -2748,6 +2921,9 @@ def _validate_replay_handoff(
             for family, values in artifacts["slacks"].get("families", {}).items()
         },
     }
+    if source == "acopf":
+        compact["acopf_iteration"] = acopf_iteration
+        compact["slack_redistribution"] = summary.get("slack_redistribution")
     summary["handoff_summary"] = compact
     if output_dir is not None:
         path = Path(output_dir) / "handoff_diagnostics" / f"op_{int(sample_idx)}.json"
@@ -2923,7 +3099,9 @@ def run_acopf_smoke(
         operating_point=prep["operating_point"],
         metadata={"raw_path": str(raw_path), "dyr_path": str(dyr_path)},
     )
-    acopf_result = dict(acopf_runner_func(case_info["case_dir"], acopf_config))
+    acopf_result = dict(acopf_runner_func(
+        case_info["case_dir"], acopf_config, **_acopf_draw(acopf_config.source_seed, sample_idx_start, sample_idx_start)
+    ))
     records.append(acopf_result)
     if not acopf_result.get("success"):
         progress = _smoke_progress(
@@ -2940,6 +3118,8 @@ def run_acopf_smoke(
             raw_path=raw_path,
             dyr_path=dyr_path,
             basecase_path=acopf_result["basecase_path"],
+            acopf_iteration=acopf_result.get("acopf_iteration"),
+            slack_redistribution_cap_mw=acopf_config.slack_redistribution_cap_mw,
             case_raw_path=case_info["case_raw"],
             pf_residual_tol=float(op_cfg.get("pf_residual_tol", 1e-8)),
             integration_config=_integration_config_from_config(config),
@@ -2968,7 +3148,7 @@ def run_acopf_smoke(
         "accepted": True,
         "reject_reason": None,
         "case_dir": case_info["case_dir"],
-        "basecase_path": acopf_result["basecase_path"],
+        "basecase_path": pf_summary.get("replay_basecase_path", acopf_result["basecase_path"]),
         "pre_acopf_attempts": prep_diag.get("attempts"),
         "pre_acopf_pf_residual": prep_diag.get("pf_residual"),
         "post_acopf_pf_validation": pf_summary,
@@ -3036,8 +3216,6 @@ def prepare_acopf_replay_context(
     sample_idx = int(sample_idx_start)
     case_dir = output_dir / "acopf_smoke" / f"op_{sample_idx}"
     case_raw = case_dir / "case.raw"
-    basecase_path = case_dir / "acopf_system" / "Basecase_solution.txt"
-    parsed = parse_exajugo_basecase(basecase_path, raw_path=case_raw)
     pf_summary = next(
         (
             record
@@ -3054,6 +3232,8 @@ def prepare_acopf_replay_context(
         ),
         {},
     )
+    basecase_path = Path(smoke_record["basecase_path"])
+    parsed = parse_exajugo_basecase(basecase_path, raw_path=case_raw)
     return {
         "success": True,
         "accepted": True,
@@ -3257,10 +3437,11 @@ def prepare_acopf_candidate_context(
     target_accepted_scenarios: int,
     max_total_attempts: int,
     remaining_attempts: int,
-    source_seed: int = 1234,
+    source_seed: int | None = None,
     uqgrid_root: str | Path | None = None,
     pf_verbose: bool = False,
     use_source_seed_for_samples: bool = False,
+    accepted_acopf_count: int = 0,
     case_root: str = "acopf_cases",
     candidate_func: Callable[..., Mapping[str, Any]] | None = None,
     op_config_resolver: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
@@ -3268,6 +3449,8 @@ def prepare_acopf_candidate_context(
     pf_validator_func: Callable[..., Mapping[str, Any]] = validate_acopf_power_flow,
 ) -> dict[str, Any]:
     """Prepare one PF-screened candidate and ACOPF-initialized UQGrid context."""
+    if source_seed is None:
+        source_seed = acopf_config.source_seed
     config_path = Path(config_path).expanduser()
     config = _load_json_config(config_path)
     if candidate_func is None or op_config_resolver is None:
@@ -3379,7 +3562,9 @@ def prepare_acopf_candidate_context(
         metadata={"raw_path": str(raw_path), "dyr_path": str(dyr_path)},
         case_root=case_root,
     )
-    acopf_result = dict(acopf_runner_func(case_info["case_dir"], acopf_config))
+    acopf_result = dict(acopf_runner_func(
+        case_info["case_dir"], acopf_config, **_acopf_draw(source_seed, sample_idx, accepted_acopf_count)
+    ))
     records.append(acopf_result)
     if not acopf_result.get("success"):
         records.append(
@@ -3413,6 +3598,8 @@ def prepare_acopf_candidate_context(
             raw_path=raw_path,
             dyr_path=dyr_path,
             basecase_path=acopf_result["basecase_path"],
+            acopf_iteration=acopf_result.get("acopf_iteration"),
+            slack_redistribution_cap_mw=acopf_config.slack_redistribution_cap_mw,
             case_raw_path=case_info["case_raw"],
             pf_residual_tol=float(op_cfg.get("pf_residual_tol", 1e-8)),
             integration_config=_integration_config_from_config(config),
@@ -3455,7 +3642,8 @@ def prepare_acopf_candidate_context(
         }
 
     try:
-        parsed = parse_exajugo_basecase(acopf_result["basecase_path"], raw_path=case_info["case_raw"])
+        replay_path = Path(pf_summary.get("replay_basecase_path", acopf_result["basecase_path"]))
+        parsed = parse_exajugo_basecase(replay_path, raw_path=case_info["case_raw"])
     except Exception as exc:
         records.append(
             {
@@ -3496,7 +3684,7 @@ def prepare_acopf_candidate_context(
         "dyr_path": dyr_path,
         "case_dir": Path(case_info["case_dir"]),
         "case_raw_path": Path(case_info["case_raw"]),
-        "basecase_path": Path(acopf_result["basecase_path"]),
+        "basecase_path": replay_path,
         "parsed_basecase": parsed,
         "post_acopf_pf_validation": pf_summary,
         "sample_idx": int(sample_idx),
@@ -4167,6 +4355,30 @@ def _write_production_state(
     _write_json(state_paths["simulation_log"], simulation_log)
 
 
+def _next_sample_after_rejections(
+    next_from_npz: int, records: Sequence[Mapping[str, Any]]
+) -> int:
+    """Advance only over a documented, consecutive tail of rejected proposals."""
+    selections = [
+        int(r["sample_idx"]) for r in records
+        if r.get("record_type") == "initialization_source_selection"
+        and int(r["sample_idx"]) >= next_from_npz
+    ]
+    groups = [
+        r for r in records if r.get("record_type") == "operating_point_group"
+        and int(r["sample_idx"]) >= next_from_npz
+    ]
+    if not selections and not groups:
+        return next_from_npz
+    # With no accepted row yet, the run may have started at a nonzero sample index.
+    start = selections[0] if next_from_npz == 0 and selections else next_from_npz
+    if (selections != list(range(start, start + len(selections)))
+            or selections != [int(r["sample_idx"]) for r in groups]
+            or any(r.get("accepted") is not False for r in groups)):
+        raise ValueError("Resume rejected: inconsistent diagnostics after last accepted sample")
+    return start + len(selections)
+
+
 def _load_production_resume_state(
     *,
     output_dir: str | Path,
@@ -4205,6 +4417,7 @@ def _load_production_resume_state(
         expected_integration_contract=expected_integration_contract,
     )
     progress = _read_json_file(state_paths["progress"], {})
+    records = _read_jsonl(state_paths["diagnostics"])
     if progress:
         if progress.get("handoff_correctness_version") != _HANDOFF_CORRECTNESS_VERSION:
             raise ValueError(
@@ -4228,6 +4441,7 @@ def _load_production_resume_state(
                 "output directory by restoring a matching progress file or removing "
                 "partial outputs before rerunning."
             )
+        resume["next_sample_idx"] = _next_sample_after_rejections(resume["next_sample_idx"], records)
         if progress_next_sample != int(resume["next_sample_idx"]):
             raise ValueError(
                 "Resume rejected: progress next_sample_idx disagrees with final/min NPZ "
@@ -4259,17 +4473,17 @@ def _load_production_resume_state(
             "directory by restoring matching metadata or removing partial outputs."
         )
 
-    records = _read_jsonl(state_paths["diagnostics"])
     saved_sampling = progress.get("sampling_config")
     if saved_sampling is not None:
         if saved_sampling != dict(expected_sampling_config):
             raise ValueError(
                 "Resume rejected: sampling settings changed: "
                 f"saved={saved_sampling}, requested={dict(expected_sampling_config)}. "
-                "Use the original --source-seed and --use-source-seed-for-samples "
-                "settings, or choose a new output directory."
+                "Use the original sampling settings or choose a new output directory."
             )
     elif progress or records or resume["accepted_count"]:
+        if "acopf_iteration_policy" in expected_sampling_config:
+            raise ValueError("Resume rejected: missing ACOPF iteration sampling settings")
         # Older runs logged the source seed but not the sampling flag.
         logged_seeds = {
             int(record["source_seed"])
@@ -4301,7 +4515,7 @@ def _load_production_resume_state(
         "simulation_log": dict(simulation_log),
         "progress": progress,
         "source_counts": _npz_source_counts(final_path),
-        "integration_contract": resume["integration_contract"],
+        "integration_contract": resume.get("integration_contract", expected_integration_contract),
     }
 
 
@@ -4494,6 +4708,12 @@ def run_acopf_production(
         "use_source_seed_for_samples": bool(use_source_seed_for_samples),
     }
 
+    if resolved_acopf_probability > 0:
+        sampling_config.update(
+            acopf_iteration_policy="one_final_per_five_v1",
+            slack_redistribution_cap_mw=acopf_config.slack_redistribution_cap_mw,
+        )
+
     basename = probml_basename or _default_probml_basename(config)
     final_path, min_path = _probml_output_paths(output_dir, basename)
     resume_state = _load_production_resume_state(
@@ -4603,6 +4823,7 @@ def run_acopf_production(
             context_kwargs.update(
                 {
                     "acopf_config": acopf_config,
+                    "accepted_acopf_count": source_counts.get("acopf", 0),
                     "case_root": "acopf_cases",
                     "acopf_runner_func": acopf_runner_func,
                     "pf_validator_func": pf_validator_func,
@@ -4958,6 +5179,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="ExaJuGO ACOPF subprocess timeout in seconds",
+    )
+    parser.add_argument(
+        "--slack-redistribution-cap-mw",
+        type=float,
+        default=None,
+        help="Maximum total non-slack Pg increase per ACOPF row in MW, including losses (default 3)",
     )
     parser.add_argument(
         "--acopf-probability",

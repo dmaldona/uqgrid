@@ -344,6 +344,8 @@ def _prepare_context(
             acopf_init.prepare_acopf_candidate_context(
                 **common,
                 acopf_config=acopf_config,
+                source_seed=acopf_config.source_seed,
+                accepted_acopf_count=int(args.sample_idx),
                 case_root="handoff_validation_cases",
             )
         )
@@ -757,7 +759,10 @@ def validate_dataset(
             "simulation_log_rows": len(simulation_log),
             "expected_fault_rows": expected_fault_rows,
         })
-        expected_next_sample_idx = int(np.max(sample_idx) + 1) if sample_idx.size else 0
+        expected_next_sample_idx = acopf_init._next_sample_after_rejections(
+            int(np.max(sample_idx) + 1) if sample_idx.size else 0,
+            acopf_init._read_jsonl(output_dir / "acopf_init_diagnostics.jsonl"),
+        )
         _check(
             checks,
             "Restart next sample index",
@@ -872,6 +877,7 @@ def _build_parser() -> argparse.ArgumentParser:
     operating.add_argument("--exajugo-base-raw", default=None)
     operating.add_argument("--exajugo-base-rop", default=None)
     operating.add_argument("--acopf-timeout-s", type=float, default=None)
+    operating.add_argument("--slack-redistribution-cap-mw", type=float, default=None)
     operating.add_argument(
         "--petsc",
         action=argparse.BooleanOptionalAction,

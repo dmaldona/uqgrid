@@ -15,9 +15,9 @@ Production mode runs this ACOPF pipeline for each accepted operating point:
 1. Generate a PF-screened UQGrid operating-point candidate using the same
    target-mode candidate logic as `generate_scenarios.py`.
 2. Patch an ExaJuGO RAW case with the candidate loads.
-3. Run ExaJuGO ACOPF with the patched RAW and base ROP.
-4. Import `acopf_system/Basecase_solution.txt` back into a fresh UQGrid system.
-5. Validate post-ACOPF power flow in UQGrid.
+3. Run ExaJuGO ACOPF to convergence with the patched RAW and base ROP.
+4. Import the selected iteration into a fresh UQGrid system.
+5. Solve PF, redistribute excess slack Pg within the cap and validate in UQGrid.
 6. Replay every configured fault in parallel.
 7. Compute final and minimum TSI during replay.
 8. Append one row to final and min ProbML NPZ files only after all faults pass.
@@ -33,6 +33,56 @@ For values between `0.0` and `1.0`, the source is sampled once per operating
 point. All faults for that operating point use the same source.
 
 Dense dynamic histories are discarded by default.
+
+## Sampling ACOPF iterations
+
+Production places one final solution in a randomly chosen slot of every five
+**accepted ACOPF rows**. This gives 20% finals in each complete block. A
+partial block can contain zero or one final. Direct-PF rows and failed
+attempts do not advance the slot. All faults share one draw and one dispatch.
+
+For the other four slots, the Julia driver samples uniformly from Ipopt
+iterations 1 through N−1. The callback holds the previous iterate and a
+reservoir sample. An iterate enters the reservoir only when the next index
+arrives. This excludes iteration zero and keeps the final iteration N out of
+intermediate draws. The optimizer completes its usual objective and must
+report a solved status and feasible primal point before export. A solve
+without the requested kind of iterate is rejected. A failed PF or replay
+also rejects the proposal. Production tries a new candidate for that slot.
+
+The source seed and accepted ACOPF count determine the final slot. The source
+seed and sample index separately seed the intermediate draw. Standalone
+smokes and the handoff validator use the requested sample index for both
+positions. Each runs one draw, which can fail the cap or a PF check.
+With the default source seed 1234, index 1 requests a final solution and
+index 7 requests an intermediate iteration.
+
+### Slack Pg redistribution
+
+Set `acopf_initialization.slack_redistribution_cap_mw` in JSON or pass
+`--slack-redistribution-cap-mw` on the CLI. The default is **3 MW**.
+The cap bounds the total non-slack Pg increase from the original schedule,
+including loss corrections. Zero rejects excess that needs redistribution.
+Values must be finite and nonnegative.
+
+When solved slack Pg exceeds its upper bound by more than the configured
+generator tolerance, share the excess in proportion to available non-slack
+headroom. Rerun AC PF with the same Q-limit settings and adjust the total
+increase for changed losses. Keep load, voltage controls, shunts, original
+slack setpoint and Q schedules fixed. Each trial starts from the original
+dispatch. Reject unresolved excess after eight passes, insufficient headroom,
+or a binding cap that leaves excess. Redistribution currently requires one
+electrical island and one slack generator. Direct UQGrid rows are unchanged.
+
+The cap and validation tolerance are independent. For example, with a
+3 MW generator tolerance, a 2 MW excess needs no correction. At the cap,
+a remaining excess is acceptable only within the configured tolerance.
+
+**Follow-up** — adopt ExaJuGO's unrelaxed line and transformer limits in a
+future validation change. Evaluate each line terminal against
+`RATEA × terminal_voltage_pu` and transformers against their MVA ratings.
+For now, keep the configured UQGrid checks. A corrected slack Pg can coexist
+with an overloaded radial feeder under the ExaJuGO definition.
 
 ## Final Power-Flow Contract
 
@@ -155,7 +205,7 @@ Check the ACOPF handoff with five undisturbed native Crank-Nicolson steps.
 ```bash
 python scripts/run/validate_acopf_init_handoff.py operating-point \
   /path/to/scenario_config.json \
-  --source acopf \
+  --source acopf --sample-idx 7 \
   --output-dir /scratch/$USER/handoff/acopf_native_cn \
   --no-petsc \
   --method cn \
@@ -241,6 +291,7 @@ The ACOPF settings are:
 | Base ROP | `--exajugo-base-rop` | `base_rop` | `EXAJUGO_BASE_ROP` |
 | ACOPF timeout | `--acopf-timeout-s` | `acopf_timeout_s` | none |
 | ACOPF probability | `--acopf-probability` | `acopf_probability` | none |
+| Total redistribution cap (MW) | `--slack-redistribution-cap-mw` | `slack_redistribution_cap_mw` | none |
 | Source seed | `--source-seed` | `source_seed` | none |
 
 The timeout defaults to `300` seconds.
@@ -275,22 +326,27 @@ Run this once on a new local machine or cluster environment:
 ```bash
 cd "$EXAJUGO_ROOT"
 julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
-julia --project=. -e 'using Ipopt, JuMP, SCACOPFSubproblems; println("ExaJuGO deps OK")'
+julia --project=. -e 'using Ipopt, JuMP; include("modules/SCACOPFSubproblems.jl"); using .SCACOPFSubproblems'
 ```
 
-The generator invokes ExaJuGO as:
+Keep `sample_acopf.jl` alongside the Python generator. It calls ExaJuGO's
+`solve_basecase` and installs a JuMP optimization hook and Ipopt callback.
+Use an Ipopt build with `GetIpoptCurrentIterate` support. The tested versions
+are Julia 1.10.11, JuMP 1.14, Ipopt.jl 1.14.3 and Ipopt 3.14.19.
 
-```bash
-"$JULIA" --project="$EXAJUGO_ROOT" "$EXAJUGO_ROOT/ACOPF.jl" \
-  "$case_dir/case.raw" "$case_dir/case.rop" \
-  "$case_dir/acopf_solution" "$case_dir/acopf_system"
-```
+The case directory contains the following files before cleanup.
 
-UQGrid replay uses:
-
-```text
-<case_dir>/acopf_system/Basecase_solution.txt
-```
+- `acopf_system/Basecase_solution.txt` and the optional flow and slack files
+  describe the converged endpoint only.
+- `acopf_solution/selected.txt` contains the sampled solution.
+  `acopf_solution/iteration.txt` records k and N. Intermediate handoff
+  reports omit the endpoint flow and slack comparisons.
+- If Pg changed, the handoff writes `replay.txt` next to the imported
+  solution. Fault workers and the dataset writer read that adjusted schedule.
+  Otherwise both use the original selected schedule. The persistent handoff
+  summary records `acopf_iteration` and `slack_redistribution`. Its full report
+  retains the original sampled dispatch, adjusted Pg when applicable and
+  PF-solved dispatch.
 
 ## ACTIVSg500 Local Development Example
 
@@ -307,7 +363,7 @@ validation. It does not run dynamic replay or write ProbML rows.
 /Users/emconsta/venvs/cnf-uqgrid-py313/bin/python \
   /Users/emconsta/Research/REPO/uqgrid-feature-acopf-init/scripts/run/generate_scenarios_acopf_init.py \
   /Users/emconsta/Research/REPO/base-surrogates-power-grid/CNF/838_tsi/config_ACTIVSg500_L1_04_C8.json \
-  --smoke-acopf \
+  --smoke-acopf --sample-idx-start 7 \
   --output-dir /private/tmp/uqgrid_acopf_smoke \
   --julia /Users/emconsta/.juliaup/bin/julia \
   --exajugo-root /Users/emconsta/Research/REPO/exajugo \
@@ -326,7 +382,7 @@ It writes one-row final and min NPZ files.
 /Users/emconsta/venvs/cnf-uqgrid-py313/bin/python \
   /Users/emconsta/Research/REPO/uqgrid-feature-acopf-init/scripts/run/generate_scenarios_acopf_init.py \
   /Users/emconsta/Research/REPO/base-surrogates-power-grid/CNF/838_tsi/config_ACTIVSg500_L1_04_C8.json \
-  --smoke-replay \
+  --smoke-replay --sample-idx-start 7 \
   --output-dir /private/tmp/uqgrid_acopf_replay_smoke \
   --julia /Users/emconsta/.juliaup/bin/julia \
   --exajugo-root /Users/emconsta/Research/REPO/exajugo \
@@ -450,13 +506,12 @@ read-only `--status` remain supported. Use the generator and the installed
 `uqgrid` package from this same feature checkout so shunt provenance is available.
 
 Keep `--source-seed` and `--use-source-seed-for-samples` unchanged on restart.
-Progress records their values in `sampling_config`; `--continue` rejects a
-different seed or flag before generating new samples, and `--status` shows the
-saved settings. Outputs with a matching correctness version but no sampling
-settings are checked against any source seed in their diagnostics, then resumed
-with a warning: their original sampling flag cannot be verified. For those runs,
-supply the original settings; they are
-recorded at the next checkpoint and validated on subsequent resumes.
+When ACOPF can run, progress also records the iteration policy and MW cap
+in `sampling_config`. Use a fresh output directory for older ACOPF campaigns
+or when changing these settings. A resume reconstructs the block position
+from the saved source labels and checks any trailing rejected attempts against
+the diagnostics. Legacy direct-only runs without sampling settings still check
+the logged seed and warn about the unverifiable sampling flag.
 
 Read status without running ACOPF, candidate generation, or replay:
 
@@ -554,7 +609,7 @@ Y       (N, Nfault, Nimpedance)
 `X[i]` stores:
 
 ```text
-[[pg_acopf_nonzero, pl_acopf],
+[[pg_replay_nonzero, pl_acopf],
  [qg_acopf_nonzero, ql_acopf_uqgrid_sign]]
 ```
 
@@ -562,7 +617,8 @@ The final and min NPZ files intentionally store different scalar TSI targets.
 
 `initialization_source` has shape `(N,)` and stores `"acopf"` or
 `"uqgrid_pf"` for each operating-point row. `acopf_feasible` has shape `(N,)`
-and is `True` for rows that used a successful ACOPF initialization. For
+and is `True` when the parent ACOPF converged. The selected intermediate
+iterate can have balance or other residuals before PF. For
 UQGrid-direct rows, it is `False` because ExaJuGO was intentionally skipped.
 The `meta` dictionary stores the normalized `integration_contract` used for
 resume compatibility checks; existing readers that access only the established
@@ -602,8 +658,9 @@ Useful flags:
 
 ## Common Failure Modes
 
-- ExaJuGO returns a nonzero exit code, times out, or does not write
-  `Basecase_solution.txt`.
+- ExaJuGO fails to converge, times out or has no eligible iteration.
+- `slack_redistribution_cap_exceeded` means the bounded adjustment could
+  not bring the slack generator within tolerance.
 - The post-ACOPF UQGrid PF validation fails or exceeds the configured residual
   tolerance.
 - Load or generator ordering does not match between ExaJuGO output and UQGrid.
